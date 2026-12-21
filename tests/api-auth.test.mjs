@@ -112,3 +112,82 @@ test("CSRF aid: bad Origin is not rescued by good Referer; same-origin GET via S
   // Sec-Fetch-Site alone (no session) still rejected
   assert.equal(guard.requireAuth(req({ "sec-fetch-site": "same-origin" })).status, 401);
 });
+
+// ── Data ownership on /api/history (Hermes P1) ──
+function setupHistory() {
+  const env = { NSAFETY_SESSION_SECRET: SECRET, NSAFETY_API_KEY: API_KEY };
+  const { session, guard } = setup(env);
+  const store = load(src("lib/inspection-store.ts"), {}, env);
+  const route = load(src("app/api/history/route.ts"), { "@/lib/inspection-store": store, "@/lib/api-guard": guard }, env);
+  return { session, route };
+}
+const HIST = "https://safety.nplusstar.ai/api/history";
+const post = (headers, body) =>
+  new Request(HIST, { method: "POST", headers: { "x-forwarded-for": `10.8.0.${++ipSeq}`, "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+test("history: anonymous rejected, owner sees own records, other session sees none", async () => {
+  const { session, route } = setupHistory();
+  const a = { origin: ORIGIN, cookie: `__Host-nsafety_session=${session.issueSessionToken()}` };
+  const b = { origin: ORIGIN, cookie: `__Host-nsafety_session=${session.issueSessionToken()}` };
+  assert.equal((await route.GET(req({ origin: ORIGIN }, HIST))).status, 401);
+  assert.equal((await route.POST(post({ origin: ORIGIN }, { summary: "x" }))).status, 401);
+  assert.equal((await route.POST(post(a, { summary: "A-secret", totalViolations: 2, id: "forged" }))).status, 200);
+  const ra = await (await route.GET(req(a, HIST))).json();
+  assert.equal(ra.records.length, 1);
+  assert.equal(ra.records[0].summary, "A-secret");
+  assert.notEqual(ra.records[0].id, "forged");
+  const rb = await (await route.GET(req(b, HIST))).json();
+  assert.deepEqual(rb.records, []);
+  const rk = await (await route.GET(req({ "x-api-key": API_KEY }, HIST))).json();
+  assert.deepEqual(rk.records, []);
+  assert.equal((await route.POST(new Request(HIST, { method: "POST", headers: { ...a, "x-forwarded-for": "10.7.0.1" }, body: "{bad" }))).status, 400);
+});
+
+// ── Frontend apiFetch session handling (Hermes P2) ──
+function loadClient(handler) {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push(String(url));
+    return handler(String(url), init, calls);
+  };
+  const code = ts.transpileModule(fs.readFileSync(src("lib/api-client.ts"), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(code, { exports, module: { exports }, fetch, Response, Promise, JSON });
+  return { apiFetch: exports.apiFetch, calls };
+}
+const ok = () => new Response("{}", { status: 200 });
+
+test("apiFetch: expired session -> one refresh then success", async () => {
+  let n = 0;
+  const { apiFetch, calls } = loadClient((u) => (u === "/api/session" ? ok() : ++n === 1 ? new Response("", { status: 401 }) : ok()));
+  assert.equal((await apiFetch("/api/history")).status, 200);
+  assert.deepEqual(calls, ["/api/session", "/api/history", "/api/session", "/api/history"]);
+});
+
+test("apiFetch: session 503 -> business API not called", async () => {
+  const { apiFetch, calls } = loadClient((u) => (u === "/api/session" ? new Response("", { status: 503 }) : ok()));
+  assert.equal((await apiFetch("/api/history")).status, 503);
+  assert.deepEqual(calls, ["/api/session"]);
+});
+
+test("apiFetch: network failure is not cached; next call retries and succeeds", async () => {
+  let first = true;
+  const { apiFetch, calls } = loadClient((u) => {
+    if (u === "/api/session") {
+      if (first) { first = false; throw new TypeError("network"); }
+      return ok();
+    }
+    return ok();
+  });
+  assert.equal((await apiFetch("/api/history")).status, 503);
+  assert.equal((await apiFetch("/api/history")).status, 200);
+  assert.deepEqual(calls, ["/api/session", "/api/session", "/api/history"]);
+});
+
+test("apiFetch: concurrent calls share one session request", async () => {
+  const { apiFetch, calls } = loadClient(() => ok());
+  await Promise.all([apiFetch("/a"), apiFetch("/b"), apiFetch("/c")]);
+  assert.equal(calls.filter((c) => c === "/api/session").length, 1);
+});

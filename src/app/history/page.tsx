@@ -18,9 +18,16 @@ interface Record {
 
 export default function HistoryPage() {
   const [records, setRecords] = useState<Record[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    apiFetch("/api/history").then((r) => r.json()).then((d) => setRecords(d.records || []));
+    apiFetch("/api/history")
+      .then(async (r) => {
+        if (!r.ok) throw new Error(r.status === 429 ? "請求太頻繁，請稍後再試" : `讀取失敗（${r.status}）`);
+        const d = await r.json();
+        setRecords(d.records || []);
+      })
+      .catch((e: unknown) => setError(e instanceof Error && e.message ? e.message : "讀取失敗，請檢查網路"));
   }, []);
 
   return (
@@ -35,7 +42,9 @@ export default function HistoryPage() {
       <main className="max-w-4xl mx-auto px-6 py-8">
         <h1 className="text-2xl font-bold mb-6">歷史巡檢紀錄</h1>
 
-        {records.length === 0 ? (
+        {error ? (
+          <div className="text-center py-16 text-red-400">{error}</div>
+        ) : records.length === 0 ? (
           <div className="text-center py-16">
             <div className="text-4xl mb-4">📋</div>
             <p className="text-gray-400 mb-4">尚無巡檢紀錄</p>

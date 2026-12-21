@@ -6,7 +6,7 @@
 // ── Auth ───────────────────────────────────────────────────────────
 
 import { createHash, timingSafeEqual } from "node:crypto";
-import { SESSION_COOKIE, readCookie, verifySessionToken } from "@/lib/session";
+import { SESSION_COOKIE, parseSessionToken, readCookie } from "@/lib/session";
 
 /**
  * 驗證請求：以下任一條件通過即 authorize：
@@ -57,9 +57,19 @@ function apiKeyValid(req: Request): boolean {
   return timingSafeEqual(a, b);
 }
 
+/**
+ * 回傳呼叫者身分（資料歸屬用）：API key 使用者為 "apikey"，瀏覽器為 "s:<session id>"；
+ * 未通過驗證回 null。
+ */
+export function getPrincipal(req: Request): string | null {
+  if (apiKeyValid(req)) return "apikey";
+  if (!originAllowed(req)) return null;
+  const sid = parseSessionToken(readCookie(req, SESSION_COOKIE));
+  return sid ? `s:${sid}` : null;
+}
+
 export function requireAuth(req: Request): Response | null {
-  if (apiKeyValid(req)) return null;
-  if (originAllowed(req) && verifySessionToken(readCookie(req, SESSION_COOKIE))) return null;
+  if (getPrincipal(req)) return null;
   return Response.json({ error: "Unauthorized" }, { status: 401 });
 }
 

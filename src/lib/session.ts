@@ -28,19 +28,28 @@ export function issueSessionToken(nowSec = Math.floor(Date.now() / 1000)): strin
   return `${payload}.${sign(secret, payload)}`;
 }
 
+/** 驗證成功回傳 session id（nonce），失敗回 null。 */
+export function parseSessionToken(
+  token: string | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000)
+): string | null {
+  const secret = getSecret();
+  if (!secret || !token || token.length > 256) return null;
+  const parts = token.split(".");
+  if (parts.length !== 4 || parts[0] !== "v1" || !parts[2]) return null;
+  const exp = Number(parts[1]);
+  if (!Number.isInteger(exp) || exp <= nowSec) return null;
+  const expected = Buffer.from(sign(secret, parts.slice(0, 3).join(".")));
+  const given = Buffer.from(parts[3]!);
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
+  return parts[2];
+}
+
 export function verifySessionToken(
   token: string | null | undefined,
   nowSec = Math.floor(Date.now() / 1000)
 ): boolean {
-  const secret = getSecret();
-  if (!secret || !token || token.length > 256) return false;
-  const parts = token.split(".");
-  if (parts.length !== 4 || parts[0] !== "v1") return false;
-  const exp = Number(parts[1]);
-  if (!Number.isInteger(exp) || exp <= nowSec) return false;
-  const expected = Buffer.from(sign(secret, parts.slice(0, 3).join(".")));
-  const given = Buffer.from(parts[3]!);
-  return expected.length === given.length && timingSafeEqual(expected, given);
+  return parseSessionToken(token, nowSec) !== null;
 }
 
 export function readCookie(req: Request, name: string): string | null {

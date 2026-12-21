@@ -15,8 +15,12 @@ function refreshSession(): Promise<boolean> {
   return inflight;
 }
 
+const sessionUnavailable = () =>
+  Response.json({ error: "Session unavailable" }, { status: 503 });
+
 export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
-  if (!ready) await refreshSession();
+  // 發證失敗（503/429/斷線）就不打業務 API；下次呼叫會重新嘗試發證
+  if (!ready && !(await refreshSession())) return sessionUnavailable();
   const res = await fetch(input, { ...init, credentials: "same-origin" });
   if (res.status !== 401) return res;
   ready = false;
