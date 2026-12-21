@@ -13,6 +13,17 @@ const SECRET = "test-secret-".padEnd(48, "x");
 const API_KEY = "test-api-key-0123456789";
 const ORIGIN = "https://safety.nplusstar.ai";
 
+// siteverify stub (no network). Mode is switched per test.
+let siteverifyMode = "normal"; // normal | down | http500
+const siteverifyCalls = [];
+async function siteverifyFetch(url, init) {
+  siteverifyCalls.push({ url: String(url), body: String(init?.body) });
+  if (siteverifyMode === "down") throw new TypeError("fetch failed");
+  if (siteverifyMode === "http500") return new Response("oops", { status: 500 });
+  const token = new URLSearchParams(String(init.body)).get("response");
+  return Response.json({ success: token === "good-token" });
+}
+
 function load(file, imports, env) {
   const code = ts.transpileModule(fs.readFileSync(file, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -26,19 +37,29 @@ function load(file, imports, env) {
       throw new Error("unexpected import " + id);
     },
     process: { env },
+    fetch: siteverifyFetch, AbortSignal, URLSearchParams,
     Response, Request, URL, Buffer, Number, Math, Date, Map, String, Set, JSON, Object, Array,
   });
   return exports;
 }
 
-function setup(env = { NSAFETY_SESSION_SECRET: SECRET, NSAFETY_API_KEY: API_KEY }) {
+const TS_SECRET = "0x-test-turnstile-secret";
+function setup(env = { NSAFETY_SESSION_SECRET: SECRET, NSAFETY_API_KEY: API_KEY, TURNSTILE_SECRET_KEY: TS_SECRET }) {
   const session = load(src("lib/session.ts"), { "node:crypto": crypto }, env);
   const guard = load(src("lib/api-guard.ts"), { "node:crypto": crypto, "@/lib/session": session }, env);
-  const route = load(src("app/api/session/route.ts"), { "@/lib/api-guard": guard, "@/lib/session": session }, env);
+  const turnstile = load(src("lib/turnstile.ts"), {}, env);
+  const route = load(src("app/api/session/route.ts"), { "@/lib/api-guard": guard, "@/lib/session": session, "@/lib/turnstile": turnstile }, env);
   return { session, guard, route };
 }
 
 let ipSeq = 0;
+const SESSION_URL = "https://safety.nplusstar.ai/api/session";
+const sessReq = (headers = {}, body) =>
+  new Request(SESSION_URL, {
+    method: "POST",
+    headers: { "x-forwarded-for": `10.6.0.${++ipSeq}`, "content-type": "application/json", ...headers },
+    body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+  });
 const req = (headers = {}, url = "https://safety.nplusstar.ai/api/history", method = "GET") =>
   new Request(url, { method, headers: { "x-forwarded-for": `10.9.0.${++ipSeq}`, ...headers } });
 
@@ -91,7 +112,7 @@ test("/api/session issues HttpOnly cookie only to allowed Origin", async () => {
   const url = "https://safety.nplusstar.ai/api/session";
   const bad = await route.POST(req({ origin: "https://evil.example" }, url, "POST"));
   assert.equal(bad.status, 401);
-  const ok = await route.POST(req({ origin: ORIGIN }, url, "POST"));
+  const ok = await route.POST(sessReq({ origin: ORIGIN }, { turnstileToken: "good-token" }));
   assert.equal(ok.status, 200);
   const cookie = ok.headers.get("set-cookie");
   assert.match(cookie, /HttpOnly/);
@@ -100,7 +121,7 @@ test("/api/session issues HttpOnly cookie only to allowed Origin", async () => {
   const token = cookie.split(";")[0].split("=")[1];
   assert.equal(session.verifySessionToken(token), true);
   const unconfigured = setup({}).route;
-  assert.equal((await unconfigured.POST(req({ origin: ORIGIN }, url, "POST"))).status, 503);
+  assert.equal((await unconfigured.POST(sessReq({ origin: ORIGIN }, { turnstileToken: "good-token" }))).status, 503);
 });
 
 test("CSRF aid: bad Origin is not rescued by good Referer; same-origin GET via Sec-Fetch-Site", () => {
@@ -144,6 +165,7 @@ test("history: anonymous rejected, owner sees own records, other session sees no
 });
 
 // ── Frontend apiFetch session handling (Hermes P2) ──
+let turnstileClientToken = "tok";
 function loadClient(handler) {
   const calls = [];
   const fetch = async (url, init) => {
@@ -154,7 +176,11 @@ function loadClient(handler) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const exports = {};
-  vm.runInNewContext(code, { exports, module: { exports }, fetch, Response, Promise, JSON });
+  const require = (id) => {
+    if (id === "@/lib/turnstile-client") return { getTurnstileToken: async () => turnstileClientToken };
+    throw new Error("unexpected import " + id);
+  };
+  vm.runInNewContext(code, { exports, module: { exports }, require, fetch, Response, Promise, JSON });
   return { apiFetch: exports.apiFetch, calls };
 }
 const ok = () => new Response("{}", { status: 200 });
@@ -193,14 +219,14 @@ test("apiFetch: concurrent calls share one session request", async () => {
 });
 
 test("page reload: /api/session keeps the same identity, owner still sees own records", async () => {
-  const env = { NSAFETY_SESSION_SECRET: SECRET, NSAFETY_API_KEY: API_KEY };
+  const env = { NSAFETY_SESSION_SECRET: SECRET, NSAFETY_API_KEY: API_KEY, TURNSTILE_SECRET_KEY: TS_SECRET };
   const { session, guard, route: sessRoute } = setup(env);
   const store = load(src("lib/inspection-store.ts"), {}, env);
   const hist = load(src("app/api/history/route.ts"), { "@/lib/inspection-store": store, "@/lib/api-guard": guard }, env);
   const SURL = "https://safety.nplusstar.ai/api/session";
   const tokenOf = (res) => res.headers.get("set-cookie").split(";")[0].split("=")[1];
 
-  const t1 = tokenOf(await sessRoute.POST(req({ origin: ORIGIN }, SURL, "POST")));
+  const t1 = tokenOf(await sessRoute.POST(sessReq({ origin: ORIGIN }, { turnstileToken: "good-token" })));
   const c1 = { origin: ORIGIN, cookie: `__Host-nsafety_session=${t1}` };
   assert.equal((await hist.POST(post(c1, { summary: "mine" }))).status, 200);
 
@@ -215,7 +241,96 @@ test("page reload: /api/session keeps the same identity, owner still sees own re
   const expired = session.issueSessionToken(Math.floor(Date.now() / 1000) - 86400, t1.split(".")[2]);
   const forged = `v1.9999999999.${t1.split(".")[2]}.AAAA`;
   for (const bad of [expired, forged]) {
-    const t3 = tokenOf(await sessRoute.POST(req({ origin: ORIGIN, cookie: `__Host-nsafety_session=${bad}` }, SURL, "POST")));
+    const t3 = tokenOf(await sessRoute.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${bad}` }, { turnstileToken: "good-token" })));
     assert.notEqual(t3.split(".")[2], t1.split(".")[2]);
   }
+});
+
+// ── Turnstile human verification before issuing a NEW session (Gemini P0) ──
+test("turnstile: missing token -> 403, siteverify not called", async () => {
+  const { route } = setup();
+  siteverifyMode = "normal";
+  const before = siteverifyCalls.length;
+  for (const body of [undefined, {}, { turnstileToken: "" }, { turnstileToken: 123 }, "{bad json"]) {
+    const res = await route.POST(sessReq({ origin: ORIGIN }, body));
+    assert.equal(res.status, 403, JSON.stringify(body));
+    assert.equal(res.headers.get("set-cookie"), null);
+  }
+  assert.equal(siteverifyCalls.length, before);
+});
+
+test("turnstile: siteverify says invalid -> 403, no session", async () => {
+  const { route } = setup();
+  siteverifyMode = "normal";
+  const res = await route.POST(sessReq({ origin: ORIGIN }, { turnstileToken: "bad-token" }));
+  assert.equal(res.status, 403);
+  assert.equal(res.headers.get("set-cookie"), null);
+  const last = siteverifyCalls.at(-1);
+  assert.equal(last.url, "https://challenges.cloudflare.com/turnstile/v0/siteverify");
+  const p = new URLSearchParams(last.body);
+  assert.equal(p.get("secret"), TS_SECRET);
+  assert.equal(p.get("response"), "bad-token");
+});
+
+test("turnstile: siteverify unreachable or HTTP error -> 403 (fail closed)", async () => {
+  const { route } = setup();
+  for (const mode of ["down", "http500"]) {
+    siteverifyMode = mode;
+    const res = await route.POST(sessReq({ origin: ORIGIN }, { turnstileToken: "good-token" }));
+    assert.equal(res.status, 403, mode);
+    assert.equal(res.headers.get("set-cookie"), null);
+  }
+  siteverifyMode = "normal";
+});
+
+test("turnstile: valid token -> session issued", async () => {
+  const { route, session } = setup();
+  siteverifyMode = "normal";
+  const res = await route.POST(sessReq({ origin: ORIGIN }, { turnstileToken: "good-token" }));
+  assert.equal(res.status, 200);
+  const token = res.headers.get("set-cookie").split(";")[0].split("=")[1];
+  assert.equal(session.verifySessionToken(token), true);
+});
+
+test("turnstile: secret not configured -> 503 even with token (fail closed)", async () => {
+  const { route } = setup({ NSAFETY_SESSION_SECRET: SECRET });
+  siteverifyMode = "normal";
+  const res = await route.POST(sessReq({ origin: ORIGIN }, { turnstileToken: "good-token" }));
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get("set-cookie"), null);
+});
+
+test("turnstile: valid existing session renews without a new challenge", async () => {
+  const { route, session } = setup();
+  siteverifyMode = "down"; // would fail if called
+  const t = session.issueSessionToken();
+  const res = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` }));
+  assert.equal(res.status, 200);
+  siteverifyMode = "normal";
+});
+
+test("apiFetch: no cookie -> renew 403 -> Turnstile token -> session -> API", async () => {
+  turnstileClientToken = "tok";
+  let sessionCalls = 0;
+  const bodies = [];
+  const { apiFetch, calls } = loadClient((u, init) => {
+    if (u === "/api/session") {
+      sessionCalls++;
+      bodies.push(init?.body ?? null);
+      return sessionCalls === 1 ? new Response("", { status: 403 }) : ok();
+    }
+    return ok();
+  });
+  assert.equal((await apiFetch("/api/history")).status, 200);
+  assert.deepEqual(calls, ["/api/session", "/api/session", "/api/history"]);
+  assert.equal(bodies[0], null);
+  assert.equal(JSON.parse(bodies[1]).turnstileToken, "tok");
+});
+
+test("apiFetch: Turnstile unavailable -> business API not called", async () => {
+  turnstileClientToken = null;
+  const { apiFetch, calls } = loadClient((u) => (u === "/api/session" ? new Response("", { status: 403 }) : ok()));
+  assert.equal((await apiFetch("/api/history")).status, 503);
+  assert.deepEqual(calls, ["/api/session"]);
+  turnstileClientToken = "tok";
 });
