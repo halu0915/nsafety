@@ -334,3 +334,80 @@ test("apiFetch: Turnstile unavailable -> business API not called", async () => {
   assert.deepEqual(calls, ["/api/session"]);
   turnstileClientToken = "tok";
 });
+
+// ── Hermes v4 suggestions ──
+test("renewal repeated several times keeps the same session id", async () => {
+  const { route, session } = setup();
+  siteverifyMode = "down"; // renewal must never need siteverify
+  let t = session.issueSessionToken();
+  const sid = t.split(".")[2];
+  for (let i = 0; i < 4; i++) {
+    const res = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` }));
+    assert.equal(res.status, 200);
+    t = res.headers.get("set-cookie").split(";")[0].split("=")[1];
+    assert.equal(t.split(".")[2], sid, `round ${i}`);
+  }
+  siteverifyMode = "normal";
+});
+
+test("invalid or expired cookie without Turnstile token -> 403, no cookie", async () => {
+  const { route, session } = setup();
+  siteverifyMode = "normal";
+  const expired = session.issueSessionToken(Math.floor(Date.now() / 1000) - 86400);
+  for (const bad of [expired, "v1.9999999999.abcdefghijklmnop.AAAA", "garbage"]) {
+    const res = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${bad}` }));
+    assert.equal(res.status, 403, bad);
+    assert.equal(res.headers.get("set-cookie"), null);
+  }
+});
+
+// Frontend Turnstile loader in a fake DOM
+function loadTurnstileClient() {
+  const scripts = [];
+  const window = {};
+  const el = () => ({ style: {}, remove() {} });
+  const document = {
+    createElement: (tag) => {
+      const e = el();
+      if (tag === "script") scripts.push(e);
+      return e;
+    },
+    head: { appendChild() {} },
+    body: { appendChild() {} },
+  };
+  const code = ts.transpileModule(fs.readFileSync(src("lib/turnstile-client.ts"), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(code, {
+    exports, module: { exports }, window, document, setTimeout, clearTimeout, Date, Math, Promise,
+    process: { env: { NEXT_PUBLIC_TURNSTILE_SITE_KEY: "1x00000000000000000000AA" } },
+  });
+  const fakeApi = { render: (_box, opts) => { setTimeout(() => opts.callback("tok-ok"), 1); return "w1"; }, remove() {} };
+  return { getTurnstileToken: exports.getTurnstileToken, scripts, window, fakeApi };
+}
+
+test("turnstile client: script load that never finishes times out, next call retries", async () => {
+  const c = loadTurnstileClient();
+  const t0 = Date.now();
+  assert.equal(await c.getTurnstileToken(30), null);
+  assert.ok(Date.now() - t0 < 1000, "deadline must include script loading");
+  assert.equal(c.scripts.length, 1);
+  const p = c.getTurnstileToken(1000);
+  assert.equal(c.scripts.length, 2, "retry must load the script again");
+  c.window.turnstile = c.fakeApi;
+  c.scripts[1].onload();
+  assert.equal(await p, "tok-ok");
+});
+
+test("turnstile client: script load error is not cached, next call succeeds", async () => {
+  const c = loadTurnstileClient();
+  const p1 = c.getTurnstileToken(1000);
+  c.scripts[0].onerror();
+  assert.equal(await p1, null);
+  const p2 = c.getTurnstileToken(1000);
+  assert.equal(c.scripts.length, 2);
+  c.window.turnstile = c.fakeApi;
+  c.scripts[1].onload();
+  assert.equal(await p2, "tok-ok");
+});
