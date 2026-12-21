@@ -30,9 +30,12 @@ function getAllowedOrigins(): string[] {
 
 export function originAllowed(req: Request): boolean {
   const allowed = getAllowedOrigins();
+  // 僅作 CSRF 輔助（瀏覽器無法偽造這些標頭；curl 可以，所以不能單獨當認證）
   const origin = req.headers.get("origin");
-  if (origin && allowed.includes(origin)) return true;
-  // 回退到 referer（部分 same-origin POST 不帶 origin）
+  if (origin) return allowed.includes(origin); // 有 Origin 就以它為準，不合法即拒
+  // 同源 GET 瀏覽器不送 Origin；Sec-Fetch-Site 不受 Referrer-Policy 影響
+  if (req.headers.get("sec-fetch-site") === "same-origin") return true;
+  // 回退到 referer
   const referer = req.headers.get("referer");
   if (referer) {
     try {

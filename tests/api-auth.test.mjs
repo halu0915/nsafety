@@ -60,15 +60,15 @@ test("forged, tampered and expired session tokens are rejected", () => {
   const expired = session.issueSessionToken(now - 2 * 86400);
   for (const t of [forged, tampered, `v1.${now + 3600}.n.${otherKey}`, expired, "garbage", "v1.x.y.z"]) {
     assert.equal(session.verifySessionToken(t), false, t);
-    assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: `nsafety_session=${t}` })).status, 401);
+    assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` })).status, 401);
   }
 });
 
 test("valid server-issued session + allowed Origin passes; session from wrong Origin fails (CSRF)", () => {
   const { guard, session } = setup();
   const t = session.issueSessionToken();
-  assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: `a=1; nsafety_session=${t}` })), null);
-  assert.equal(guard.requireAuth(req({ origin: "https://evil.example", cookie: `nsafety_session=${t}` })).status, 401);
+  assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: `a=1; __Host-nsafety_session=${t}` })), null);
+  assert.equal(guard.requireAuth(req({ origin: "https://evil.example", cookie: `__Host-nsafety_session=${t}` })).status, 401);
 });
 
 test("x-api-key still works; wrong key rejected", () => {
@@ -82,7 +82,7 @@ test("fail closed when NSAFETY_SESSION_SECRET is missing or short", () => {
   for (const env of [{}, { NSAFETY_SESSION_SECRET: "short" }]) {
     const { session, guard } = setup(env);
     assert.equal(session.issueSessionToken(), null);
-    assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: "nsafety_session=v1.9999999999.n.s" })).status, 401);
+    assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: "__Host-nsafety_session=v1.9999999999.n.s" })).status, 401);
   }
 });
 
@@ -101,4 +101,14 @@ test("/api/session issues HttpOnly cookie only to allowed Origin", async () => {
   assert.equal(session.verifySessionToken(token), true);
   const unconfigured = setup({}).route;
   assert.equal((await unconfigured.POST(req({ origin: ORIGIN }, url, "POST"))).status, 503);
+});
+
+test("CSRF aid: bad Origin is not rescued by good Referer; same-origin GET via Sec-Fetch-Site", () => {
+  const { guard, session } = setup();
+  const c = `__Host-nsafety_session=${session.issueSessionToken()}`;
+  assert.equal(guard.requireAuth(req({ origin: "https://evil.example", referer: ORIGIN + "/", cookie: c })).status, 401);
+  assert.equal(guard.requireAuth(req({ "sec-fetch-site": "same-origin", cookie: c })), null);
+  assert.equal(guard.requireAuth(req({ "sec-fetch-site": "cross-site", cookie: c })).status, 401);
+  // Sec-Fetch-Site alone (no session) still rejected
+  assert.equal(guard.requireAuth(req({ "sec-fetch-site": "same-origin" })).status, 401);
 });

@@ -8,8 +8,9 @@
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
-export const SESSION_COOKIE = "nsafety_session";
-export const SESSION_TTL_SEC = 12 * 60 * 60;
+// __Host- 前綴：瀏覽器強制 Secure、Path=/、不可帶 Domain，防子網域覆寫
+export const SESSION_COOKIE = "__Host-nsafety_session";
+export const SESSION_TTL_SEC = 2 * 60 * 60;
 
 function getSecret(): string | null {
   const s = process.env.NSAFETY_SESSION_SECRET;
@@ -53,5 +54,5 @@ export function readCookie(req: Request, name: string): string | null {
 }
 
 export function sessionCookieHeader(token: string): string {
-  return `${SESSION_COOKIE}=${token}; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL_SEC}`;
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL_SEC}`;
 }

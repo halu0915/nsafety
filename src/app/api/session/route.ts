@@ -3,6 +3,8 @@
 import { originAllowed, rateLimit } from "@/lib/api-guard";
 import { issueSessionToken, sessionCookieHeader } from "@/lib/session";
 
+export const runtime = "nodejs"; // 依賴 node:crypto
+
 export async function POST(request: Request) {
   if (!originAllowed(request)) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
