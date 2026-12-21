@@ -3,7 +3,7 @@
 // 已持有簽章有效 session 的瀏覽器（重新整理）只續期、沿用原 id，不必重驗。
 import { getClientIp, originAllowed, rateLimit } from "@/lib/api-guard";
 import { verifyTurnstile } from "@/lib/turnstile";
-import { SESSION_COOKIE, issueSessionToken, parseSessionToken, readCookie, sessionCookieHeader } from "@/lib/session";
+import { SESSION_COOKIE, issueSessionToken, parseSession, readCookie, sessionCookieHeader } from "@/lib/session";
 
 export const runtime = "nodejs"; // 依賴 node:crypto
 
@@ -15,7 +15,8 @@ export async function POST(request: Request) {
   if (limited) return limited;
   // 已有有效 cookie（例如重新整理頁面）就沿用原 session id 只續期，不換新身分；
   // 只有簽章有效的 id 會被沿用，偽造或過期的 cookie 一律換新。
-  const existing = parseSessionToken(readCookie(request, SESSION_COOKIE));
+  // 超過總期限（首次發證 + 30 天）的 cookie 會被 parseSession 拒絕 → 需重過 Turnstile、拿新 id。
+  const existing = parseSession(readCookie(request, SESSION_COOKIE));
   if (!existing) {
     let body: { turnstileToken?: unknown } = {};
     try {

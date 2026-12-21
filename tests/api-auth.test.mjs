@@ -24,6 +24,12 @@ async function siteverifyFetch(url, init) {
   return Response.json({ success: token === "good-token" });
 }
 
+// Controllable clock for the code under test (Date.now only).
+let fakeNowMs = null;
+class TestDate extends Date {
+  static now() { return fakeNowMs ?? Date.now(); }
+}
+
 function load(file, imports, env) {
   const code = ts.transpileModule(fs.readFileSync(file, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -38,7 +44,7 @@ function load(file, imports, env) {
     },
     process: { env },
     fetch: siteverifyFetch, AbortSignal, URLSearchParams,
-    Response, Request, URL, Buffer, Number, Math, Date, Map, String, Set, JSON, Object, Array,
+    Response, Request, URL, Buffer, Number, Math, Date: TestDate, Map, String, Set, JSON, Object, Array,
   });
   return exports;
 }
@@ -74,12 +80,13 @@ test("forged, tampered and expired session tokens are rejected", () => {
   const { guard, session } = setup();
   const now = Math.floor(Date.now() / 1000);
   const good = session.issueSessionToken();
-  const [v, exp, nonce, sig] = good.split(".");
-  const forged = `v1.${now + 3600}.abc.${sig}`;
-  const tampered = `${v}.${Number(exp) + 999}.${nonce}.${sig}`;
-  const otherKey = crypto.createHmac("sha256", "y".repeat(48)).update(`v1.${now + 3600}.n`).digest("base64url");
+  const [v, iat, exp, sid, sig] = good.split(".");
+  const forged = `v2.${iat}.${now + 3600}.abcdefghijklmnopqr.${sig}`;
+  const tampered = `${v}.${iat}.${Number(exp) + 999}.${sid}.${sig}`;
+  const otherPayload = `v2.${now}.${now + 3600}.abcdefghijklmnopqr`;
+  const otherKey = crypto.createHmac("sha256", "y".repeat(48)).update(otherPayload).digest("base64url");
   const expired = session.issueSessionToken(now - 2 * 86400);
-  for (const t of [forged, tampered, `v1.${now + 3600}.n.${otherKey}`, expired, "garbage", "v1.x.y.z"]) {
+  for (const t of [forged, tampered, `${otherPayload}.${otherKey}`, expired, "garbage", "v2.x.y.z.w"]) {
     assert.equal(session.verifySessionToken(t), false, t);
     assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` })).status, 401);
   }
@@ -232,17 +239,18 @@ test("page reload: /api/session keeps the same identity, owner still sees own re
 
   // reload: page calls /api/session again with the existing cookie
   const t2 = tokenOf(await sessRoute.POST(req(c1, SURL, "POST")));
-  assert.equal(t2.split(".")[2], t1.split(".")[2], "session id must be kept");
+  assert.equal(t2.split(".")[3], t1.split(".")[3], "session id must be kept");
   const r = await (await hist.GET(req({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t2}` }, HIST))).json();
   assert.equal(r.records.length, 1);
   assert.equal(r.records[0].summary, "mine");
 
   // forged / expired cookie must NOT carry its id over
-  const expired = session.issueSessionToken(Math.floor(Date.now() / 1000) - 86400, t1.split(".")[2]);
-  const forged = `v1.9999999999.${t1.split(".")[2]}.AAAA`;
+  const nowS = Math.floor(Date.now() / 1000);
+  const expired = session.issueSessionToken(nowS - 86400, { sid: t1.split(".")[3], iat: nowS - 86400 });
+  const forged = `v2.${nowS}.9999999999.${t1.split(".")[3]}.AAAA`;
   for (const bad of [expired, forged]) {
     const t3 = tokenOf(await sessRoute.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${bad}` }, { turnstileToken: "good-token" })));
-    assert.notEqual(t3.split(".")[2], t1.split(".")[2]);
+    assert.notEqual(t3.split(".")[3], t1.split(".")[3]);
   }
 });
 
@@ -340,12 +348,12 @@ test("renewal repeated several times keeps the same session id", async () => {
   const { route, session } = setup();
   siteverifyMode = "down"; // renewal must never need siteverify
   let t = session.issueSessionToken();
-  const sid = t.split(".")[2];
+  const sid = t.split(".")[3];
   for (let i = 0; i < 4; i++) {
     const res = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` }));
     assert.equal(res.status, 200);
     t = res.headers.get("set-cookie").split(";")[0].split("=")[1];
-    assert.equal(t.split(".")[2], sid, `round ${i}`);
+    assert.equal(t.split(".")[3], sid, `round ${i}`);
   }
   siteverifyMode = "normal";
 });
@@ -354,7 +362,7 @@ test("invalid or expired cookie without Turnstile token -> 403, no cookie", asyn
   const { route, session } = setup();
   siteverifyMode = "normal";
   const expired = session.issueSessionToken(Math.floor(Date.now() / 1000) - 86400);
-  for (const bad of [expired, "v1.9999999999.abcdefghijklmnop.AAAA", "garbage"]) {
+  for (const bad of [expired, "v2.1.9999999999.abcdefghijklmnop.AAAA", "garbage"]) {
     const res = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${bad}` }));
     assert.equal(res.status, 403, bad);
     assert.equal(res.headers.get("set-cookie"), null);
@@ -410,4 +418,88 @@ test("turnstile client: script load error is not cached, next call succeeds", as
   c.window.turnstile = c.fakeApi;
   c.scripts[1].onload();
   assert.equal(await p2, "tok-ok");
+});
+
+// ── 30-day absolute session lifetime (issued_at) ──
+const DAY = 86400;
+const sidOf = (t) => t.split(".")[3];
+const iatOf = (t) => Number(t.split(".")[1]);
+const cookieOf = (res) => res.headers.get("set-cookie")?.split(";")[0].split("=")[1] ?? null;
+
+test("30-day cap: renewals keep issued_at; day 29 renew OK; day 31 needs Turnstile and gets a new id", async () => {
+  const { route } = setup();
+  siteverifyMode = "normal";
+  const T0 = Date.now();
+  try {
+    fakeNowMs = T0;
+    let t = cookieOf(await route.POST(sessReq({ origin: ORIGIN }, { turnstileToken: "good-token" })));
+    const sid = sidOf(t);
+    const iat = iatOf(t);
+    // browser keeps renewing every 90 minutes (TTL is 2h)
+    const step = 90 * 60 * 1000;
+    while (fakeNowMs + step <= T0 + 29 * DAY * 1000) {
+      fakeNowMs += step;
+      const res = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` }));
+      assert.equal(res.status, 200);
+      t = cookieOf(res);
+      assert.equal(sidOf(t), sid);
+      assert.equal(iatOf(t), iat, "issued_at must not move on renewal");
+    }
+    // day 29: still renewable
+    assert.ok(fakeNowMs >= T0 + 28.9 * DAY * 1000);
+    // keep renewing up to the cap; exp must never pass iat + 30d
+    while (fakeNowMs + step < T0 + 31 * DAY * 1000) {
+      fakeNowMs += step;
+      const res = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` }));
+      if (res.status !== 200) break;
+      t = cookieOf(res);
+      assert.ok(Number(t.split(".")[2]) <= iat + 30 * DAY);
+    }
+    // day 31: renewal without Turnstile is refused, no cookie
+    fakeNowMs = T0 + 31 * DAY * 1000;
+    const refused = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` }));
+    assert.equal(refused.status, 403);
+    assert.equal(refused.headers.get("set-cookie"), null);
+    // with Turnstile: brand new identity
+    const fresh = cookieOf(await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t}` }, { turnstileToken: "good-token" })));
+    assert.notEqual(sidOf(fresh), sid);
+    assert.equal(iatOf(fresh), Math.floor(fakeNowMs / 1000));
+  } finally {
+    fakeNowMs = null;
+  }
+});
+
+test("30-day cap: parse rejects issued_at older than 30 days even with valid exp window", () => {
+  const { session } = setup();
+  const now = Math.floor(Date.now() / 1000);
+  // last renewal 1h before the cap
+  const t = session.issueSessionToken(now - DAY / 24, { sid: "abcdefghijklmnopqr", iat: now - 30 * DAY + 1800 });
+  assert.ok(t);
+  assert.ok(Number(t.split(".")[2]) <= now + 1800, "exp capped at iat + 30d");
+  assert.equal(session.parseSession(t, now + 1700)?.sid, "abcdefghijklmnopqr");
+  assert.equal(session.parseSession(t, now + 1800), null);
+  // issuing a renewal past the cap is refused
+  assert.equal(session.issueSessionToken(now, { sid: "abcdefghijklmnopqr", iat: now - 31 * DAY }), null);
+});
+
+test("tampering issued_at breaks the signature", () => {
+  const { session } = setup();
+  const t = session.issueSessionToken();
+  const [v, iat, exp, sid, sig] = t.split(".");
+  for (const newIat of [Number(iat) + 1, Number(iat) + 20 * DAY, Number(iat) - 1]) {
+    assert.equal(session.parseSession(`${v}.${newIat}.${exp}.${sid}.${sig}`), null, String(newIat));
+  }
+  assert.ok(session.parseSession(t));
+});
+
+test("legacy v1 token (no issued_at) is invalid, even if correctly signed", async () => {
+  const { session, guard, route } = setup();
+  const now = Math.floor(Date.now() / 1000);
+  const payload = `v1.${now + 3600}.abcdefghijklmnopqr`;
+  const v1 = `${payload}.${crypto.createHmac("sha256", SECRET).update(payload).digest("base64url")}`;
+  assert.equal(session.parseSession(v1), null);
+  assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: `__Host-nsafety_session=${v1}` })).status, 401);
+  const res = await route.POST(sessReq({ origin: ORIGIN, cookie: `__Host-nsafety_session=${v1}` }));
+  assert.equal(res.status, 403);
+  assert.equal(res.headers.get("set-cookie"), null);
 });
