@@ -21,10 +21,17 @@ function sign(secret: string, payload: string): string {
   return createHmac("sha256", secret).update(payload).digest("base64url");
 }
 
-export function issueSessionToken(nowSec = Math.floor(Date.now() / 1000)): string | null {
+/**
+ * 簽發 token。帶 sessionId（必須是已驗證過的既有 id）時沿用原身分只續期；否則產生新 id。
+ */
+export function issueSessionToken(
+  nowSec = Math.floor(Date.now() / 1000),
+  sessionId?: string | null
+): string | null {
   const secret = getSecret();
   if (!secret) return null;
-  const payload = `v1.${nowSec + SESSION_TTL_SEC}.${randomBytes(16).toString("base64url")}`;
+  const sid = sessionId && /^[A-Za-z0-9_-]{16,64}$/.test(sessionId) ? sessionId : randomBytes(16).toString("base64url");
+  const payload = `v1.${nowSec + SESSION_TTL_SEC}.${sid}`;
   return `${payload}.${sign(secret, payload)}`;
 }
 

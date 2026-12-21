@@ -191,3 +191,31 @@ test("apiFetch: concurrent calls share one session request", async () => {
   await Promise.all([apiFetch("/a"), apiFetch("/b"), apiFetch("/c")]);
   assert.equal(calls.filter((c) => c === "/api/session").length, 1);
 });
+
+test("page reload: /api/session keeps the same identity, owner still sees own records", async () => {
+  const env = { NSAFETY_SESSION_SECRET: SECRET, NSAFETY_API_KEY: API_KEY };
+  const { session, guard, route: sessRoute } = setup(env);
+  const store = load(src("lib/inspection-store.ts"), {}, env);
+  const hist = load(src("app/api/history/route.ts"), { "@/lib/inspection-store": store, "@/lib/api-guard": guard }, env);
+  const SURL = "https://safety.nplusstar.ai/api/session";
+  const tokenOf = (res) => res.headers.get("set-cookie").split(";")[0].split("=")[1];
+
+  const t1 = tokenOf(await sessRoute.POST(req({ origin: ORIGIN }, SURL, "POST")));
+  const c1 = { origin: ORIGIN, cookie: `__Host-nsafety_session=${t1}` };
+  assert.equal((await hist.POST(post(c1, { summary: "mine" }))).status, 200);
+
+  // reload: page calls /api/session again with the existing cookie
+  const t2 = tokenOf(await sessRoute.POST(req(c1, SURL, "POST")));
+  assert.equal(t2.split(".")[2], t1.split(".")[2], "session id must be kept");
+  const r = await (await hist.GET(req({ origin: ORIGIN, cookie: `__Host-nsafety_session=${t2}` }, HIST))).json();
+  assert.equal(r.records.length, 1);
+  assert.equal(r.records[0].summary, "mine");
+
+  // forged / expired cookie must NOT carry its id over
+  const expired = session.issueSessionToken(Math.floor(Date.now() / 1000) - 86400, t1.split(".")[2]);
+  const forged = `v1.9999999999.${t1.split(".")[2]}.AAAA`;
+  for (const bad of [expired, forged]) {
+    const t3 = tokenOf(await sessRoute.POST(req({ origin: ORIGIN, cookie: `__Host-nsafety_session=${bad}` }, SURL, "POST")));
+    assert.notEqual(t3.split(".")[2], t1.split(".")[2]);
+  }
+});
