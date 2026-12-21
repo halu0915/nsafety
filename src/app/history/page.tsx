@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
+import { apiFetch } from "@/lib/api-client";
 
 interface Record {
   id: string;
@@ -19,7 +20,7 @@ export default function HistoryPage() {
   const [records, setRecords] = useState<Record[]>([]);
 
   useEffect(() => {
-    fetch("/api/history").then((r) => r.json()).then((d) => setRecords(d.records || []));
+    apiFetch("/api/history").then((r) => r.json()).then((d) => setRecords(d.records || []));
   }, []);
 
   return (

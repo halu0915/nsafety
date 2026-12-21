@@ -1,0 +1,104 @@
+// Regression tests: API auth must not trust a client-supplied Origin header alone.
+// Transpiles the real source and runs it in a VM (same approach as safety-search.test.mjs).
+// Run: npm test
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import crypto from "node:crypto";
+import ts from "typescript";
+
+const src = (p) => new URL(`../src/${p}`, import.meta.url);
+const SECRET = "test-secret-".padEnd(48, "x");
+const API_KEY = "test-api-key-0123456789";
+const ORIGIN = "https://safety.nplusstar.ai";
+
+function load(file, imports, env) {
+  const code = ts.transpileModule(fs.readFileSync(file, "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(code, {
+    exports,
+    module: { exports },
+    require: (id) => {
+      if (id in imports) return imports[id];
+      throw new Error("unexpected import " + id);
+    },
+    process: { env },
+    Response, Request, URL, Buffer, Number, Math, Date, Map, String, Set, JSON, Object, Array,
+  });
+  return exports;
+}
+
+function setup(env = { NSAFETY_SESSION_SECRET: SECRET, NSAFETY_API_KEY: API_KEY }) {
+  const session = load(src("lib/session.ts"), { "node:crypto": crypto }, env);
+  const guard = load(src("lib/api-guard.ts"), { "node:crypto": crypto, "@/lib/session": session }, env);
+  const route = load(src("app/api/session/route.ts"), { "@/lib/api-guard": guard, "@/lib/session": session }, env);
+  return { session, guard, route };
+}
+
+let ipSeq = 0;
+const req = (headers = {}, url = "https://safety.nplusstar.ai/api/history", method = "GET") =>
+  new Request(url, { method, headers: { "x-forwarded-for": `10.9.0.${++ipSeq}`, ...headers } });
+
+test("Origin header alone is rejected (the reported bypass)", () => {
+  const { guard } = setup();
+  assert.equal(guard.requireAuth(req({ origin: ORIGIN })).status, 401);
+  assert.equal(guard.requireAuth(req({ referer: ORIGIN + "/history" })).status, 401);
+  assert.equal(guard.requireAuth(req()).status, 401);
+});
+
+test("forged, tampered and expired session tokens are rejected", () => {
+  const { guard, session } = setup();
+  const now = Math.floor(Date.now() / 1000);
+  const good = session.issueSessionToken();
+  const [v, exp, nonce, sig] = good.split(".");
+  const forged = `v1.${now + 3600}.abc.${sig}`;
+  const tampered = `${v}.${Number(exp) + 999}.${nonce}.${sig}`;
+  const otherKey = crypto.createHmac("sha256", "y".repeat(48)).update(`v1.${now + 3600}.n`).digest("base64url");
+  const expired = session.issueSessionToken(now - 2 * 86400);
+  for (const t of [forged, tampered, `v1.${now + 3600}.n.${otherKey}`, expired, "garbage", "v1.x.y.z"]) {
+    assert.equal(session.verifySessionToken(t), false, t);
+    assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: `nsafety_session=${t}` })).status, 401);
+  }
+});
+
+test("valid server-issued session + allowed Origin passes; session from wrong Origin fails (CSRF)", () => {
+  const { guard, session } = setup();
+  const t = session.issueSessionToken();
+  assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: `a=1; nsafety_session=${t}` })), null);
+  assert.equal(guard.requireAuth(req({ origin: "https://evil.example", cookie: `nsafety_session=${t}` })).status, 401);
+});
+
+test("x-api-key still works; wrong key rejected", () => {
+  const { guard } = setup();
+  assert.equal(guard.requireAuth(req({ "x-api-key": API_KEY })), null);
+  assert.equal(guard.requireAuth(req({ "x-api-key": API_KEY + "x" })).status, 401);
+  assert.equal(guard.requireAuth(req({ "x-api-key": "" })).status, 401);
+});
+
+test("fail closed when NSAFETY_SESSION_SECRET is missing or short", () => {
+  for (const env of [{}, { NSAFETY_SESSION_SECRET: "short" }]) {
+    const { session, guard } = setup(env);
+    assert.equal(session.issueSessionToken(), null);
+    assert.equal(guard.requireAuth(req({ origin: ORIGIN, cookie: "nsafety_session=v1.9999999999.n.s" })).status, 401);
+  }
+});
+
+test("/api/session issues HttpOnly cookie only to allowed Origin", async () => {
+  const { route, session } = setup();
+  const url = "https://safety.nplusstar.ai/api/session";
+  const bad = await route.POST(req({ origin: "https://evil.example" }, url, "POST"));
+  assert.equal(bad.status, 401);
+  const ok = await route.POST(req({ origin: ORIGIN }, url, "POST"));
+  assert.equal(ok.status, 200);
+  const cookie = ok.headers.get("set-cookie");
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /Secure/);
+  assert.match(cookie, /SameSite=Strict/);
+  const token = cookie.split(";")[0].split("=")[1];
+  assert.equal(session.verifySessionToken(token), true);
+  const unconfigured = setup({}).route;
+  assert.equal((await unconfigured.POST(req({ origin: ORIGIN }, url, "POST"))).status, 503);
+});

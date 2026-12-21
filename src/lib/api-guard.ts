@@ -5,15 +5,20 @@
 
 // ── Auth ───────────────────────────────────────────────────────────
 
+import { createHash, timingSafeEqual } from "node:crypto";
+import { SESSION_COOKIE, readCookie, verifySessionToken } from "@/lib/session";
+
 /**
- * 驗證請求來源：以下任一條件通過即 authorize：
- *  (1) Origin/Referer 在 ALLOWED_ORIGINS 內 → 自家網站的瀏覽器 fetch
+ * 驗證請求：以下任一條件通過即 authorize：
+ *  (1) 伺服器簽發的 session cookie 有效（見 /api/session）且 Origin/Referer 在白名單
+ *      → 自家網站的瀏覽器 fetch。Origin 只當 CSRF 輔助，單獨帶 Origin 不再放行。
  *  (2) x-api-key header 匹配 NSAFETY_API_KEY → 直接 API 使用者（curl / 合作夥伴）
  *
  * 兩個都不符 → 401。
  *
  * 設定方式（Vercel env）：
- *  - NSAFETY_API_KEY (任一存在即可開啟其中一個 mode；fallback 16+ 字元)
+ *  - NSAFETY_SESSION_SECRET（32+ 字元隨機值；未設時 session 一律無效）
+ *  - NSAFETY_API_KEY（16+ 字元；選用）
  *  - NSAFETY_ALLOWED_ORIGINS (逗號分隔，預設 "https://safety.nplusstar.ai")
  */
 function getAllowedOrigins(): string[] {
@@ -23,7 +28,7 @@ function getAllowedOrigins(): string[] {
   return ["https://safety.nplusstar.ai"];
 }
 
-function originAllowed(req: Request): boolean {
+export function originAllowed(req: Request): boolean {
   const allowed = getAllowedOrigins();
   const origin = req.headers.get("origin");
   if (origin && allowed.includes(origin)) return true;
@@ -42,12 +47,16 @@ function apiKeyValid(req: Request): boolean {
   const expected = process.env.NSAFETY_API_KEY;
   if (!expected || expected.length < 16) return false;
   const provided = req.headers.get("x-api-key");
-  return provided === expected;
+  if (!provided) return false;
+  // 比對雜湊，長度不同也不會提早返回
+  const a = createHash("sha256").update(provided).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
 }
 
 export function requireAuth(req: Request): Response | null {
-  if (originAllowed(req)) return null;
   if (apiKeyValid(req)) return null;
+  if (originAllowed(req) && verifySessionToken(readCookie(req, SESSION_COOKIE))) return null;
   return Response.json({ error: "Unauthorized" }, { status: 401 });
 }
 

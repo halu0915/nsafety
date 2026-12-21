@@ -2,6 +2,7 @@
 
 import { useState, useRef } from "react";
 import Link from "next/link";
+import { apiFetch } from "@/lib/api-client";
 
 interface Violation {
   item: string;
@@ -65,7 +66,7 @@ export default function InspectPage() {
       formData.append("image", updated[i].file);
 
       try {
-        const resp = await fetch("/api/inspect", { method: "POST", body: formData });
+        const resp = await apiFetch("/api/inspect", { method: "POST", body: formData });
         const data = await resp.json();
         updated[i].loading = false;
         if (data.success) {
