@@ -5,15 +5,20 @@
 
 // ── Auth ───────────────────────────────────────────────────────────
 
+import { createHash, timingSafeEqual } from "node:crypto";
+import { SESSION_COOKIE, parseSessionToken, readCookie } from "@/lib/session";
+
 /**
- * 驗證請求來源：以下任一條件通過即 authorize：
- *  (1) Origin/Referer 在 ALLOWED_ORIGINS 內 → 自家網站的瀏覽器 fetch
+ * 驗證請求：以下任一條件通過即 authorize：
+ *  (1) 伺服器簽發的 session cookie 有效（見 /api/session）且 Origin/Referer 在白名單
+ *      → 自家網站的瀏覽器 fetch。Origin 只當 CSRF 輔助，單獨帶 Origin 不再放行。
  *  (2) x-api-key header 匹配 NSAFETY_API_KEY → 直接 API 使用者（curl / 合作夥伴）
  *
  * 兩個都不符 → 401。
  *
  * 設定方式（Vercel env）：
- *  - NSAFETY_API_KEY (任一存在即可開啟其中一個 mode；fallback 16+ 字元)
+ *  - NSAFETY_SESSION_SECRET（32+ 字元隨機值；未設時 session 一律無效）
+ *  - NSAFETY_API_KEY（16+ 字元；選用）
  *  - NSAFETY_ALLOWED_ORIGINS (逗號分隔，預設 "https://safety.nplusstar.ai")
  */
 function getAllowedOrigins(): string[] {
@@ -23,11 +28,14 @@ function getAllowedOrigins(): string[] {
   return ["https://safety.nplusstar.ai"];
 }
 
-function originAllowed(req: Request): boolean {
+export function originAllowed(req: Request): boolean {
   const allowed = getAllowedOrigins();
+  // 僅作 CSRF 輔助（瀏覽器無法偽造這些標頭；curl 可以，所以不能單獨當認證）
   const origin = req.headers.get("origin");
-  if (origin && allowed.includes(origin)) return true;
-  // 回退到 referer（部分 same-origin POST 不帶 origin）
+  if (origin) return allowed.includes(origin); // 有 Origin 就以它為準，不合法即拒
+  // 同源 GET 瀏覽器不送 Origin；Sec-Fetch-Site 不受 Referrer-Policy 影響
+  if (req.headers.get("sec-fetch-site") === "same-origin") return true;
+  // 回退到 referer
   const referer = req.headers.get("referer");
   if (referer) {
     try {
@@ -42,12 +50,26 @@ function apiKeyValid(req: Request): boolean {
   const expected = process.env.NSAFETY_API_KEY;
   if (!expected || expected.length < 16) return false;
   const provided = req.headers.get("x-api-key");
-  return provided === expected;
+  if (!provided) return false;
+  // 比對雜湊，長度不同也不會提早返回
+  const a = createHash("sha256").update(provided).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * 回傳呼叫者身分（資料歸屬用）：API key 使用者為 "apikey"，瀏覽器為 "s:<session id>"；
+ * 未通過驗證回 null。
+ */
+export function getPrincipal(req: Request): string | null {
+  if (apiKeyValid(req)) return "apikey";
+  if (!originAllowed(req)) return null;
+  const sid = parseSessionToken(readCookie(req, SESSION_COOKIE));
+  return sid ? `s:${sid}` : null;
 }
 
 export function requireAuth(req: Request): Response | null {
-  if (originAllowed(req)) return null;
-  if (apiKeyValid(req)) return null;
+  if (getPrincipal(req)) return null;
   return Response.json({ error: "Unauthorized" }, { status: 401 });
 }
 
@@ -61,7 +83,7 @@ const RATE_LIMIT_MAX = 10; // 10 req / 60s / IP
 type Bucket = { count: number; resetAt: number };
 const buckets = new Map<string, Bucket>();
 
-function getClientIp(req: Request): string {
+export function getClientIp(req: Request): string {
   const forwarded = req.headers.get("x-forwarded-for");
   if (forwarded) return forwarded.split(",")[0]!.trim();
   const realIp = req.headers.get("x-real-ip");

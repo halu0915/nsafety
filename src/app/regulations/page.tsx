@@ -2,6 +2,7 @@
 
 import { useState, useRef, useEffect } from "react";
 import Link from "next/link";
+import { apiFetch } from "@/lib/api-client";
 
 interface ChatMessage {
   role: "user" | "assistant";
@@ -29,7 +30,7 @@ export default function RegulationsPage() {
     setLoading(true);
 
     try {
-      const resp = await fetch("/api/regulations/chat", {
+      const resp = await apiFetch("/api/regulations/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
